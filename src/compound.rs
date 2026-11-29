@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // CompoundEmotion — 复合情绪分析 / Compound emotion analysis
 
+use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 
 use crate::{EmotionState, InertiaModifiers, LongingState};
@@ -15,6 +16,16 @@ pub struct EmotionSnapshot {
     /// 想念引擎运行时状态 / Longing engine runtime state
     #[serde(default)]
     pub longing_state: Option<LongingState>,
+    /// 引擎随机源内部状态 — 恢复后从暂停点续上同一条噪声序列
+    /// Engine RNG internal state — a restored run continues the exact noise sequence.
+    ///
+    /// `None` 表示快照来自 0.3.0 及更早版本 / `None` for snapshots from ≤0.3.0.
+    #[serde(default)]
+    pub rng: Option<ChaCha12Rng>,
+    /// 初始随机种子（展示用途，真正的续跑靠 `rng`）
+    /// Initial seed (informational; `rng` is what resumes the sequence).
+    #[serde(default)]
+    pub seed: Option<u64>,
 }
 
 // ════════════════════════════════════════════════════════════════════

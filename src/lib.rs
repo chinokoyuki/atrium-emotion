@@ -6,8 +6,9 @@
 //!
 //! 情感状态机：PAD 三维模型 + OU 随机漂移 + 昼夜节律 + 情绪惯性 + 22 种复合情绪 + 想念/重逢动态。
 
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::Rng;
+use rand::SeedableRng;
+use rand_chacha::ChaCha12Rng;
 use serde::{Deserialize, Serialize};
 
 // ════════════════════════════════════════════════════════════════════
@@ -301,11 +302,14 @@ pub struct EmotionEngine {
     /// 重逢爆发配置 / Reunion burst configuration
     reunion_burst: Option<ReunionBurst>,
     /// 引擎内部随机源（漂移与想念共用）/ Internal RNG shared by drift and longing
-    rng: StdRng,
+    rng: ChaCha12Rng,
+    /// 当前随机种子 — 记录下来以便随快照持久化 / Current seed, recorded for snapshot persistence
+    seed: u64,
 }
 
 impl EmotionEngine {
     pub fn new(default: EmotionState, decay_rate: f32) -> Self {
+        let seed = rand::random::<u64>();
         Self {
             current: default.clone(),
             default,
@@ -315,7 +319,8 @@ impl EmotionEngine {
             inertia: None,
             longing: None,
             reunion_burst: None,
-            rng: StdRng::from_entropy(),
+            rng: ChaCha12Rng::seed_from_u64(seed),
+            seed,
         }
     }
 
@@ -327,8 +332,19 @@ impl EmotionEngine {
     /// With the same construction and call order, two runs produce bit-identical
     /// PAD states — useful for replays, deterministic tests, and aligned simulations.
     pub fn with_seed(mut self, seed: u64) -> Self {
-        self.rng = StdRng::seed_from_u64(seed);
+        self.rng = ChaCha12Rng::seed_from_u64(seed);
+        self.seed = seed;
         self
+    }
+
+    /// 当前随机种子 / Initial RNG seed (informational).
+    ///
+    /// 完整回放状态由 [`snapshot()`](Self::snapshot) 承载（内含 RNG 状态），
+    /// 此值仅用于展示与记录。
+    /// The full replay state lives in [`snapshot()`](Self::snapshot) (which
+    /// serializes the RNG itself); this value is for display and bookkeeping.
+    pub fn seed(&self) -> u64 {
+        self.seed
     }
 
     /// 启用 OU 随机漂移 / Enable OU stochastic drift.
@@ -519,12 +535,29 @@ impl EmotionEngine {
                 .map(|i| i.modifiers.clone())
                 .unwrap_or_default(),
             longing_state: self.longing.as_ref().map(|(_, s)| s.clone()),
+            rng: Some(self.rng.clone()),
+            seed: Some(self.seed),
         }
     }
 
     /// 从快照恢复运行时状态 / Restore runtime state from snapshot.
+    ///
+    /// 快照携带 RNG 内部状态时（0.4.0+），恢复后随机序列从快照点精确续跑；
+    /// 仅有种子时回退为重播种（序列从头开始）；旧版快照（两者皆无）不动当前 RNG。
+    /// When the snapshot carries RNG state (0.4.0+), the noise sequence resumes
+    /// exactly at the snapshot point. A seed-only snapshot falls back to
+    /// reseeding; legacy snapshots with neither leave the current RNG untouched.
     pub fn restore(&mut self, snap: &EmotionSnapshot) {
         self.current = snap.current.clone();
+        if let Some(ref rng) = snap.rng {
+            self.rng = rng.clone();
+            if let Some(seed) = snap.seed {
+                self.seed = seed;
+            }
+        } else if let Some(seed) = snap.seed {
+            self.rng = ChaCha12Rng::seed_from_u64(seed);
+            self.seed = seed;
+        }
         if let Some(ref mut inertia) = self.inertia {
             inertia.history = snap.inertia_history.iter().copied().collect();
             inertia.dominant_duration = snap.inertia_dominant_duration;
@@ -858,8 +891,8 @@ mod tests {
     fn test_drift_step_with_seed_matches() {
         let drift = DriftParams::new(0.05, 0.01);
         let current = [0.3, -0.2, 0.1];
-        let mut a = StdRng::seed_from_u64(7);
-        let mut b = StdRng::seed_from_u64(7);
+        let mut a = ChaCha12Rng::seed_from_u64(7);
+        let mut b = ChaCha12Rng::seed_from_u64(7);
         for _ in 0..50 {
             assert_eq!(
                 drift.step_with(&mut a, current),
@@ -874,8 +907,8 @@ mod tests {
         let params = LongingParams::default();
         let current = [0.0, 0.0, 0.0];
         let target = [-0.25, 0.05, -0.15];
-        let mut a = StdRng::seed_from_u64(11);
-        let mut b = StdRng::seed_from_u64(11);
+        let mut a = ChaCha12Rng::seed_from_u64(11);
+        let mut b = ChaCha12Rng::seed_from_u64(11);
         for _ in 0..32 {
             assert_eq!(
                 params.step_toward_with(&mut a, current, target),
@@ -911,6 +944,82 @@ mod tests {
                 "同种子 tick 序列应逐位一致"
             );
         }
+    }
+
+    #[test]
+    fn test_seed_accessor_returns_pinned_seed() {
+        let engine = EmotionEngine::new(EmotionState::new(0.0, 0.0, 0.0), 0.1).with_seed(42);
+        assert_eq!(engine.seed(), 42);
+    }
+
+    #[test]
+    fn test_new_records_its_seed() {
+        // new() 用的熵种子必须被记录，否则快照无法续跑 / new() must record its entropy seed
+        let engine = EmotionEngine::new(EmotionState::new(0.0, 0.0, 0.0), 0.1);
+        assert_ne!(engine.seed(), 0);
+    }
+
+    #[test]
+    fn test_snapshot_restore_continues_noise_sequence() {
+        // 快照 + 种子 = 完整回放状态 / Snapshot + seed = full replay state
+        let build = |seed: u64| {
+            let mut longing_state = LongingState::new([-0.25, 0.05, -0.15]);
+            longing_state.intensity = 0.7;
+            let mut engine = EmotionEngine::new(EmotionState::new(0.0, 0.0, 0.0), 0.05)
+                .with_seed(seed)
+                .with_drift(DriftParams::new(0.05, 0.01))
+                .with_inertia(EmotionalInertia::default())
+                .with_longing(LongingParams::default(), longing_state);
+            engine.affect(&EmotionState::new(0.3, 0.1, 0.0));
+            engine
+        };
+
+        let mut a = build(0xBEEF);
+        for _ in 0..100 {
+            a.tick_with_hour(9);
+        }
+        let snap = a.snapshot();
+        assert_eq!(snap.seed, Some(0xBEEF));
+
+        // B 从快照点续跑 / B continues from the snapshot point
+        let mut b = build(0xDEAD);
+        b.restore(&snap);
+        for _ in 0..100 {
+            a.tick_with_hour(9);
+            b.tick_with_hour(9);
+            assert_eq!(
+                a.current().pad(),
+                b.current().pad(),
+                "restore + seed 后续跑应与原引擎逐位一致"
+            );
+        }
+    }
+
+    #[test]
+    fn test_legacy_snapshot_without_seed_restores() {
+        // 0.3.0 的旧快照没有 seed 字段，反序列化与恢复不应失败
+        // Legacy ≤0.3.0 snapshots lack the seed field; deserialize and restore must work
+        let mut engine = EmotionEngine::new(EmotionState::new(0.0, 0.0, 0.0), 0.1)
+            .with_drift(DriftParams::new(0.02, 0.01));
+        engine.affect(&EmotionState::new(0.5, 0.5, 0.5));
+        engine.tick_with_hour(12);
+
+        let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+        {
+            let obj = value.as_object_mut().unwrap();
+            obj.remove("rng");
+            obj.remove("seed");
+        }
+        assert!(value.get("rng").is_none() && value.get("seed").is_none());
+
+        let snap: EmotionSnapshot = serde_json::from_value(value).unwrap();
+        assert_eq!(snap.rng, None);
+        assert_eq!(snap.seed, None);
+
+        let mut restored =
+            EmotionEngine::new(EmotionState::new(0.0, 0.0, 0.0), 0.1).with_seed(12345);
+        restored.restore(&snap);
+        assert_eq!(restored.seed(), 12345, "旧快照不应覆盖调用方设置的种子");
     }
 
     // ── CircadianModulator 测试 ──

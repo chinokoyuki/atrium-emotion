@@ -11,8 +11,6 @@
 
 维护一个三维情感状态（愉悦–唤醒–支配，即 Mehrabian & Russell 的 PAD 模型），并让它按经得起推敲的方式运动：空闲时随机漂移、随昼夜节律起伏、情绪持续时会粘滞，最后把状态归类为离散标签——11 种基本情绪、22 种复合情绪。
 
-不依赖 LLM、数据库、异步运行时。只有 f32 运算、119 个单元测试和一套 criterion 基准。
-
 ## 适用场景
 
 - 游戏 NPC：需要一个真实的心境，而不是一个 mood 标志位
@@ -23,7 +21,7 @@
 
 ```toml
 [dependencies]
-atrium-emotion = "0.3"
+atrium-emotion = "0.4"
 ```
 
 需要 Rust 1.82+。
@@ -89,6 +87,8 @@ let engine = EmotionEngine::new(default, 0.05)
 ```
 
 相同种子、相同调用顺序下，PAD 值逐位一致，回放和确定性测试都能用。如果只单独调用一步，`DriftParams::step_with(&mut rng, current)` 和 `LongingParams::step_toward_with(&mut rng, current, target)` 接受任意 `rand::Rng`。
+
+0.4 起，快照连同 RNG 内部状态一起序列化：`snapshot()` 保存、`restore()` 放回，持久化的模拟恢复后从暂停点精确续跑同一条噪声序列，不用额外记账。（`engine.seed()` 返回初始种子，用于展示。）示例见 [`examples/replay.rs`](examples/replay.rs)（`cargo run --example replay`）。
 
 ## 模块
 

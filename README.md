@@ -11,8 +11,6 @@ A small affective-computing engine for Rust.
 
 It maintains a 3-dimensional emotional state (Pleasure–Arousal–Dominance, after Mehrabian & Russell) and moves it around in ways that hold up to scrutiny: it drifts when idle, follows a daily rhythm, gets sticky when a mood lingers, and classifies the result into discrete labels — 11 basic ones, 22 compound ones.
 
-No LLM, no database, no async runtime. Just f32 math, 119 unit tests, and a criterion bench suite.
-
 ## Where this fits
 
 - Game NPCs that need an actual mood instead of a mood flag
@@ -23,7 +21,7 @@ No LLM, no database, no async runtime. Just f32 math, 119 unit tests, and a crit
 
 ```toml
 [dependencies]
-atrium-emotion = "0.3"
+atrium-emotion = "0.4"
 ```
 
 Requires Rust 1.82+.
@@ -89,6 +87,8 @@ let engine = EmotionEngine::new(default, 0.05)
 ```
 
 Same seed, same call order — PAD values come out bit-identical, which covers replays and deterministic tests. If you drive a single step yourself, `DriftParams::step_with(&mut rng, current)` and `LongingParams::step_toward_with(&mut rng, current, target)` take any `rand::Rng`.
+
+Since 0.4, snapshots carry the RNG's internal state: `snapshot()` serializes it, `restore()` puts it back, and a persisted simulation resumes the exact noise sequence it paused on — no extra bookkeeping. (`engine.seed()` reports the initial seed for display purposes.) See [`examples/replay.rs`](examples/replay.rs) (`cargo run --example replay`).
 
 ## Modules
 
